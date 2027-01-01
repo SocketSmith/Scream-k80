@@ -7197,19 +7197,38 @@ int main(int argc, char** argv) {
     int wT = env("M5N_WIN") ? std::min(TWMAX, std::max(1, atoi(env("M5N_WIN")))) : 1;   // verify windows of wT tokens (phase 4 test)
     int mtpk = env("M5N_MTP_K") ? std::min(TWMAX - 1, std::max(0, atoi(env("M5N_MTP_K")))) : 0;   // MTP drafts a window (phase 4)
     if (mtpk > 0) wT = mtpk + 1;
+    const bool env_w1 = env("M5N_W1") && atoi(env("M5N_W1")) != 0;
+    bool sweep_needs_win = false, sweep_needs_mtp = false;
+    if (const char* sweep_env = env("M5N_SWEEP")) {
+        std::string item;
+        for (char ch : std::string(sweep_env) + ";") {
+            if (ch == ';' || ch == ',') {
+                const size_t eq = item.find('=');
+                if (eq != std::string::npos) {
+                    const std::string k = item.substr(0, eq), v = item.substr(eq + 1);
+                    if (k == "wt" && atoi(v.c_str()) > 1) sweep_needs_win = true;
+                    else if (k == "w1" && atoi(v.c_str()) != 0) sweep_needs_win = true;
+                    else if (k == "mk" && atoi(v.c_str()) > 0) sweep_needs_win = true, sweep_needs_mtp = true;
+                }
+                item.clear();
+            } else {
+                item.push_back(ch);
+            }
+        }
+    }
     int drafts[TWMAX] = {}, nd = 0;   // the head's drafts for the next window
     float dprob[TWMAX] = {};          // ... and how sure it is of them (M5N_MTP_TRACE=FILE: run, their probabilities, how many stood)
     FILE* ftr = env("M5N_MTP_TRACE") ? std::fopen(env("M5N_MTP_TRACE"), "w") : nullptr;
     mtp_beside(model);
     Model M(model);
-    load_model(M, ctx, slots, 0, chunk, wT > 1);
+    load_model(M, ctx, slots, 0, chunk, wT > 1 || env_w1 || sweep_needs_win);
     std::vector<std::thread> th;
     bool old = env("M5N_OLD") != nullptr;
     Engine E(M);
     E.kv_need(ctx);   // (the test program: the whole context's rows from the start)
     E.cpu_init();
-    if (mtpk > 0) {
-        if (M.mtp_il < 0) throw std::runtime_error("M5N_MTP_K needs the GGUF's MTP head (and M5N_MTP not 0)");
+    if (mtpk > 0 || sweep_needs_mtp) {
+        if (M.mtp_il < 0) throw std::runtime_error("M5N_MTP_K / M5N_SWEEP mk= needs the GGUF's MTP head (and M5N_MTP not 0)");
         CK(cudaHostAlloc((void**) &E.hembM, (size_t) TWMAX * N * 4, cudaHostAllocPortable));
     }
     if (const char* v = env("M5N_DEC")) E.dec = atoi(v);
@@ -7471,7 +7490,13 @@ int main(int argc, char** argv) {
                     else if (k == "k1") E.keep1 = atoi(v.c_str());
                     else if (k == "mf") E.mtp_few = atoi(v.c_str()) != 0;
                     else if (k == "mt") E.mtp_tail = atoi(v.c_str());
-                    else if (k == "mk") mtpk = std::min(TWMAX - 1, std::max(0, atoi(v.c_str()))), wT = mtpk + 1;   // (M5N_MTP_K for this run on)
+                    else if (k == "mk") {
+                        mtpk = std::min(TWMAX - 1, std::max(0, atoi(v.c_str()))), wT = mtpk + 1;   // (M5N_MTP_K for this run on)
+                        if (mtpk > 0) {
+                            if (M.mtp_il < 0) throw std::runtime_error("M5N_SWEEP mk= needs the GGUF's MTP head (and M5N_MTP not 0)");
+                            if (!E.hembM) CK(cudaHostAlloc((void**) &E.hembM, (size_t) TWMAX * N * 4, cudaHostAllocPortable));
+                        }
+                    }
                     else if (k == "wo") E.wovl = atoi(v.c_str());
                     else if (k == "rs") E.rts = atoi(v.c_str());
                     else if (k == "tr") E.mvtq_r = atoi(v.c_str()) == 2 ? 2 : 4;
