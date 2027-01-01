@@ -1,3 +1,60 @@
+# Scream K80
+
+Fork of [Megla123/Scream-P100](https://github.com/Megla123/Scream-P100) extending all seven inference engines to a **Tesla K80** (single dual-GPU card with **2× 12 GB GK210 dies**, `sm_37`, CUDA 11.8, exposed as two separate 12 GB CUDA devices) and older dual-socket / AVX2 / 12 GB-per-GPU hardware, along with host-RAM KV tiering, long-context scaling, and UI additions.
+
+*(Eight of nine K80/UI/fix PRs — `#162`, `#163`, `#164`, `#166`–`#170` — are already merged into upstream `Megla123/Scream-P100`; this branch tracks upstream `main` plus open PRs `#165` (`strata-split-2`) and `#175` (docs).)*
+
+## What This Fork Adds
+
+- **Kepler (`sm_37`) & CUDA 11.8 toolchain support across all 7 engines** (`q4e`, `strata-split-2`, `mg`, `m5n`, `inkling2`, `hy41`, `ds4`): shared FP16/half2 compatibility shims (`scripts/kepler_fp16_compat.cuh`), CUDA 11.8 `cudaGraphInstantiate` / `g++-11` build support (`scripts/toolchain.sh`), Kepler `vmad` DP4A fallbacks, and native FP32 prefill/decode kernels for architectures without hardware FP16.
+- **AVX2 CPU expert offload** (`engine-hy41`, `engine-ds4` V4/V4.1): AVX2+FMA+F16C+BMI2 CPU expert paths (`AVX2=1`) for hosts without AVX-512 VNNI.
+- **Host-RAM KV tiering & long-context scaling (up to 1M tokens, host-RAM-bound past VRAM):**
+  - 24 GB total VRAM across a K80's two 12 GB dies does not hold 1M tokens of KV cache by itself. Each 1M-capable engine keeps the recent/active KV tier in VRAM (e.g., 64k tokens for `ink2`, `hy41`, `ds4` V4.1) and tiers the remaining KV into mapped **host RAM** (`INK2_KV_HOST`, `HY41_KV_HOST`, `DS4_KV_HOST`, plus host-pooled KV in `q4e`/`m5n`), so capacity and long-context attention past the VRAM tier are **host-RAM-bound** (~24–147 GB host RAM depending on model).
+  - Exact FP16 host-tier indexers (`Q4E_KPOOL_HOST`, `M5N_KI_HOST`, `DS4_KI_Q8=0`) plus optional lossy INT8 pooled index keys (`Q4E_KPOOL_Q8`, `M5N_KI_Q8`, `DS4_KI_Q8=1`) where VRAM is tighter.
+  - DeepSeek V4.1 sparse candidate-list indexing (`clist` / `k_topk_cand`), short-window CUDA graph caps (`Q4E_GRAPH_SHORT_T`), and host-RAM / CPU vision policies so multimodal encoders do not displace MoE expert slots or KV cache.
+- **Storage, NUMA & host-topology ergonomics:** sequential expert loading (`*_SEQ_LOAD`) for HDD/USB-backed weights, NUMA node pinning (`*_NODES`, `*_KV_NODE`, `HY41_ENGRAM_NODE`), and opt-in `cudaDeviceScheduleYield`.
+- **General fixes & Web UI:** Strata chat Web UI integration for `engine-m5n` (`--no-webui` for API-only, reload/keepalive fixes), `engine-q4e` cuBLAS dense scratch sizing, `engine-mg` per-`(dev, stream)` prefill context, and full build/attribution notes in [docs/KEPLER.md](docs/KEPLER.md).
+
+## Building for Tesla K80 (`sm_37`, CUDA 11.8)
+
+Requires **NVIDIA R470 driver**, **CUDA 11.8** (last toolkit supporting `sm_37`), and **`g++-11`** (host compiler ceiling for CUDA 11.8):
+
+```bash
+CUDA=/usr/local/cuda-11.8 HOSTCXX=g++-11 ARCH=sm_37 CUBLAS=1 bash engine-q4e/build.sh
+CUDA=/usr/local/cuda-11.8 HOSTCXX=g++-11 bash build.sh --k80
+CUDA=/usr/local/cuda-11.8 HOST_CXX=g++-11 bash engine-inkling2/build.sh --k80
+CUDA=/usr/local/cuda-11.8 ARCH=sm_37 bash engine-mg/build.sh
+CUDA=/usr/local/cuda-11.8 ARCH=sm_37 bash engine-m5n/build.sh
+CUDA=/usr/local/cuda-11.8 ARCH=sm_37 AVX2=1 bash engine-hy41/build.sh
+CUDA=/usr/local/cuda-11.8 ARCH=sm_37 MODEL=v41 VNNI=0 AVX2=1 bash engine-ds4/build.sh   # or MODEL=v4
+```
+
+*(For container builds on modern Linux hosts with R470, use `nvidia/cuda:11.8.0-devel-ubuntu22.04` with `g++-11` and remove `/usr/local/cuda-11.8/compat` so the container uses the host R470 driver.)*
+
+## Tesla K80 Benchmarks, Host RAM & Vision (1× K80 = 2× 12 GB GK210 dies, `sm_37`, 130 W/die)
+
+Measured on **one Tesla K80** (dual GK210 card: two `sm_37` dies, `11,441 MiB` usable VRAM per die, recognized as 2 CUDA devices with P2P over the internal PLX bridge, CUDA 11.8, `g++-11`, 130 W/die / 260 W card) + **dual Xeon E5-2680 v3 (AVX2)** at temperature 0. Long contexts beyond VRAM tier KV into host RAM (host-RAM-bound):
+
+| Engine | Model & Quant | Context (KV Tiering) | Host RAM (Text) | Vision (Host RAM / GPU VRAM) | Reading (Prefill) | Writing (Fresh / After Long) |
+|---|---|---:|---|---|---:|---:|
+| **`engine-q4e`** | Qwen4-35B-A3B `UD-Q3_K_XL` + MTP | **40k VRAM / 1M host** | 40k: **~40 GB**<br>1M: **~96 GB** *(~76 GB host KV + ~10.5 GB experts)* | CPU `strata-vision` (`mmproj-F16`, **0.9 GB** RAM) · **0 MiB VRAM** | **231.62 tok/s** *(38.8k)* | **54.23** / **45.38 tok/s** |
+| **`engine-m5n`** | Mistral 5 Nano 95B `MXFP4` + MTP | **128k / 1M host** | 128k: **~52 GB**<br>1M: **~64 GB** *(46.2 GiB experts + 8.6 GB KV)* | CPU `m5n_vis` (`mmproj-Q8_0`, **1.83 GB** RAM) · **0 MiB VRAM** | **204.60 tok/s** *(35.4k)* | **43.03** / **28.97 tok/s** |
+| **`engine-inkling2`** | Inkling 2 Mini 26.4B `NVFP4` + DFlash 2 | **64k VRAM / 1M host** | ≤128k: **small** *(100% experts & KV in VRAM)*<br>1M: **~24 GB** *(~16 GiB host `KV8`)* | CPU `ink2_vis` (`mmproj-BF16` in RAM) · **0 MiB VRAM** | **160.02 tok/s** *(39.6k)* | **26.49** / **18.09 tok/s** |
+| **`strata-split-2`** | Qwen3.8-Flash-Next 125B `IQ3_S` + Q4_0 MTP | **256k–1M host** | **~96 GB** *(~79 GiB model/experts in RAM)* | CPU `strata-vision` (`mmproj-BF16`, **0.91 GB** RAM) · **0 MiB VRAM** | **156.94 tok/s** *(38.8k)* | **20.76** / **20.23 tok/s** |
+| **`engine-mg`** | Muse Glimmer 1.5 30B `INT4-Q4_K` | **384k–512k VRAM** | **small** *(model & KV in VRAM; 1M exceeds 2×12 GB)* | CPU `mg_vis` (`mmproj-INT4` in RAM) · **0 MiB VRAM** | **52.2 tok/s** | **10.4–10.7 tok/s** |
+| **`engine-hy41`** | Hy4.1 Flash 220B `INT4` + 33.2 GiB Engram + DFly 2.1 | **64k VRAM / 1M host** | ≤256k: **~112 GB** *(71.7 GiB exp + 33.2 GiB Engram)*<br>1M: **~140 GB** *(+25.3 GiB host FP16 KV)* | Built-in `hy41_vit` (**0.93 GB** RAM) · **0 MiB permanent VRAM** *(borrows expert slots while encoding)* | **88.67 tok/s** *(35.6k)* | **17.99** / **15.75 tok/s** |
+| **`engine-ds4`** | DeepSeek V4.1 Flash 552B `IQ1_M` + 111 GB SSD Engram + DSpark | **64k VRAM / 1M host** | **~128–147 GB** *(~115.2 GB pinned RAM + KV; Engram on SSD)* | N/A *(text-only)* | **89.7 / 138.0 tok/s** *(4k/16k)* | **12.76 / 12.59 tok/s** |
+
+**Key K80 notes:**
+- **Vision stays out of permanent VRAM:** On 11,441 MiB K80 dies, keeping `mmproj` encoders on CPU in host RAM (`"gpu": false` / `--vis-on cpu` / `--vision-device cpu`) avoids displacing MoE expert slots or KV cache, preserving text/code speed and long-context headroom. (`hy41`'s built-in encoder keeps its 0.93 GB weights in host RAM and temporarily borrows GPU expert slots only while encoding an image.)
+- **Long-context verification:** `q4e` 1M `6/6` 50k needle (`2.93 s` CPU PNG); `m5n` 1M `4,427` expert slots + `6/6` 35k needle (`9.52 s` CPU PNG); `inkling2` 1M `100%` VRAM experts + `6/6` 70.4k cross-tier needle (`11.59 s` CPU PNG); `strata-split-2` 512k/1M verified (`158–161` read, `17.7–18.1` write); `hy41` 1M `6/6` needle + 64/64 two-tier `kv_clear` parity; `ds4` 1M `43.5` read / `6.32` write at 1.04M + 134.4M-float bit-identical `clist` logit parity past 33k.
+
+---
+
+## Upstream Documentation (`Megla123/Scream-P100`)
+
+The section below is the upstream `Megla123/Scream-P100` README (covering Tesla P100 `sm_60` and other upstream-supported cards):
+
 <div align="center">
 
 # 😱 Scream P100

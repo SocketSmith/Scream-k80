@@ -25,3 +25,10 @@ __pycache__/
 /engine-mg/serve/mg_vis
 /engine-mg/serve/mg_vis-gpu
 /*.log
+/engine-m5n/ref/ref_dump
+/engine-ds4/ds4
+/engine-ds4/ds41
+/engine-ds4/*.o
+/engine-ds4/*.log
+/engine-hy41/hy41
+/engine-hy41/*.log
